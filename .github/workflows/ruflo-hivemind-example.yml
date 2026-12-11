@@ -48,7 +48,7 @@ jobs:
     permissions:
       contents: write
       actions: write
-    uses: AsperitasConsulting/maestro-ai-github-workflows/.github/workflows/ruflo-hivemind.yml@v1.0.0
+    uses: AsperitasConsulting/maestro-ai-github-workflows/.github/workflows/ruflo-hivemind.yml@v1.0.8
     secrets:
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
       MAESTRO_GH_TOKEN: ${{ secrets.MAESTRO_GH_TOKEN }}
