@@ -176,6 +176,136 @@ jobs:
           chmod +x "$HOME/bin/claude"
           echo "$HOME/bin" >> "$GITHUB_PATH"
 
+      - name: Prepare bounded step summary helper
+        run: |
+          # GitHub uploads $GITHUB_STEP_SUMMARY after the step script exits and
+          # errors the step when that file is larger than 1024 KiB. The helper
+          # is written to RUNNER_TEMP so it stays out of the caller checkout
+          # and cannot be picked up by the later git add.
+          cat > "$RUNNER_TEMP/append-bounded-summary.sh" << 'EOF'
+          #!/usr/bin/env bash
+          # Append stdout/stderr to $GITHUB_STEP_SUMMARY without exceeding
+          # GitHub's per-step limit of 1024 KiB. An oversized file is rejected
+          # after this script exits and fails the step even when the command
+          # itself succeeded.
+          set -euo pipefail
+
+          title="${1:?title required}"
+          stdout_file="${2:?stdout file required}"
+          stderr_file="${3:?stderr file required}"
+          preamble="${4:-}"
+
+          # Stay 8 KiB under the runner's 1024*1024 byte check. Summaries within
+          # a couple of bytes of the limit are sometimes dropped with no error.
+          cap=$((1024 * 1024 - 8192))
+          hard_limit=$((1024 * 1024))
+
+          stdout_size=$(wc -c < "$stdout_file" | tr -d '[:space:]')
+          stderr_size=$(wc -c < "$stderr_file" | tr -d '[:space:]')
+          stdout_keep=$stdout_size
+          stderr_keep=$stderr_size
+
+          summary_file=$(mktemp)
+          trimmed=""
+          trap '[[ -n "$summary_file" ]] && rm -f "$summary_file"; [[ -n "$trimmed" ]] && rm -f "$trimmed"' EXIT
+
+          render_summary() {
+            {
+              echo "## ${title}"
+              echo ""
+              if [[ -n "$preamble" ]]; then
+                printf '%s\n\n' "$preamble"
+              fi
+
+              echo "### Standard output"
+              echo '```'
+              if (( stdout_keep > 0 )); then
+                head -c "$stdout_keep" "$stdout_file"
+              fi
+              echo ""
+              echo '```'
+              if (( stdout_keep < stdout_size )); then
+                echo ""
+                echo "_Standard output truncated from ${stdout_size} bytes to ${stdout_keep} bytes so this step summary stays within the 1024 KiB GitHub Actions limit. Full output is in the step logs._"
+              fi
+
+              echo ""
+              echo "### Standard error"
+              echo '```'
+              if (( stderr_keep > 0 )); then
+                head -c "$stderr_keep" "$stderr_file"
+              fi
+              echo ""
+              echo '```'
+              if (( stderr_keep < stderr_size )); then
+                echo ""
+                echo "_Standard error truncated from ${stderr_size} bytes to ${stderr_keep} bytes so this step summary stays within the 1024 KiB GitHub Actions limit. Full output is in the step logs._"
+              fi
+            } > "$summary_file"
+          }
+
+          render_summary
+          size=$(wc -c < "$summary_file" | tr -d '[:space:]')
+
+          if (( size > cap )); then
+            # Reserve up to 64 KiB for stderr, where failures usually show up,
+            # and give the rest of the budget to stdout. If stdout does not need
+            # that much, stderr keeps the leftover. 4 KiB is reserved for
+            # headings and the truncation notes added above.
+            budget=$((cap - 4096))
+            stderr_cap=$((64 * 1024))
+            if (( stderr_size < stderr_cap )); then
+              stderr_cap=$stderr_size
+            fi
+            if (( stderr_cap > budget )); then
+              stderr_cap=$budget
+            fi
+            stdout_cap=$((budget - stderr_cap))
+            if (( stdout_size < stdout_cap )); then
+              stdout_keep=$stdout_size
+              stderr_keep=$((budget - stdout_keep))
+              if (( stderr_keep > stderr_size )); then
+                stderr_keep=$stderr_size
+              fi
+            else
+              stdout_keep=$stdout_cap
+              stderr_keep=$stderr_cap
+            fi
+
+            render_summary
+            size=$(wc -c < "$summary_file" | tr -d '[:space:]')
+            echo "::warning title=Step summary truncated::Job summary output exceeded 1024 KiB and was truncated (stdout ${stdout_size} -> ${stdout_keep} bytes, stderr ${stderr_size} -> ${stderr_keep} bytes). Full output is in the step logs."
+          fi
+
+          if (( size > cap )); then
+            notice=$'\n```\n\n_Step summary truncated to stay within the 1024 KiB GitHub Actions limit. Full output is in the step logs._\n'
+            notice_bytes=$(printf '%s' "$notice" | wc -c | tr -d '[:space:]')
+            keep=$((cap - notice_bytes))
+            if (( keep < 0 )); then
+              keep=0
+            fi
+            trimmed=$(mktemp)
+            if (( keep > 0 )); then
+              head -c "$keep" "$summary_file" > "$trimmed"
+            fi
+            printf '%s' "$notice" >> "$trimmed"
+            mv "$trimmed" "$summary_file"
+            trimmed=""
+            size=$(wc -c < "$summary_file" | tr -d '[:space:]')
+          fi
+
+          if (( size >= hard_limit )); then
+            echo "::warning title=Step summary skipped::Refusing to upload a ${size} byte step summary. Full output is in the step logs."
+            {
+              echo "## ${title}"
+              echo ""
+              echo "_Output was too large for the step summary. Full output is in the step logs._"
+            } > "$summary_file"
+          fi
+
+          cat "$summary_file" >> "$GITHUB_STEP_SUMMARY"
+          EOF
+
       - name: Initialize RuFlo
         run: |
           stdout_file="$(mktemp)"
@@ -191,19 +321,11 @@ jobs:
           cat "$stdout_file"
           cat "$stderr_file" >&2
 
-          {
-            echo "## Initialize RuFlo"
-            echo ""
-            echo "### Standard output"
-            echo '```'
-            cat "$stdout_file"
-            echo '```'
-            echo ""
-            echo "### Standard error"
-            echo '```'
-            cat "$stderr_file"
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
+          bash "$RUNNER_TEMP/append-bounded-summary.sh" \
+            "Initialize RuFlo" \
+            "$stdout_file" \
+            "$stderr_file" \
+            || echo "::warning title=Step summary skipped::Could not write the job summary. Full output is in the step logs."
 
           exit "$exit_code"
 
@@ -224,19 +346,11 @@ jobs:
           cat "$stdout_file"
           cat "$stderr_file" >&2
 
-          {
-            echo "## Initialize RuFlo hive-mind"
-            echo ""
-            echo "### Standard output"
-            echo '```'
-            cat "$stdout_file"
-            echo '```'
-            echo ""
-            echo "### Standard error"
-            echo '```'
-            cat "$stderr_file"
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
+          bash "$RUNNER_TEMP/append-bounded-summary.sh" \
+            "Initialize RuFlo hive-mind" \
+            "$stdout_file" \
+            "$stderr_file" \
+            || echo "::warning title=Step summary skipped::Could not write the job summary. Full output is in the step logs."
 
           exit "$exit_code"
 
@@ -259,22 +373,13 @@ jobs:
           cat "$stdout_file"
           cat "$stderr_file" >&2
 
-          {
-            echo "## Run RuFlo hive-mind swarm"
-            echo ""
-            echo "Primary model: \`${ANTHROPIC_MODEL}\`"
-            echo "Fast model: \`${ANTHROPIC_DEFAULT_HAIKU_MODEL}\`"
-            echo ""
-            echo "### Standard output"
-            echo '```'
-            cat "$stdout_file"
-            echo '```'
-            echo ""
-            echo "### Standard error"
-            echo '```'
-            cat "$stderr_file"
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
+          preamble=$(printf 'Primary model: `%s`\nFast model: `%s`' "$ANTHROPIC_MODEL" "$ANTHROPIC_DEFAULT_HAIKU_MODEL")
+          bash "$RUNNER_TEMP/append-bounded-summary.sh" \
+            "Run RuFlo hive-mind swarm" \
+            "$stdout_file" \
+            "$stderr_file" \
+            "$preamble" \
+            || echo "::warning title=Step summary skipped::Could not write the job summary. Full output is in the step logs."
 
           exit "$exit_code"
 
